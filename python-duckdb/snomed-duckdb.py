@@ -2,6 +2,7 @@ import argparse
 import logging
 import os
 import re
+import socket
 import sys
 import tempfile
 import zipfile
@@ -17,6 +18,7 @@ IN_MEMORY_KEYWORD = ":memory:"
 UI_PORT = 4213
 UI_INSTALL_COMMAND = "INSTALL ui;"
 UI_LOAD_COMMAND = "LOAD ui;"
+UI_SET_PORT_COMMAND = f"SET ui_local_port = {UI_PORT};"
 UI_START_COMMAND = "CALL start_ui();"
 COPY_OPTIONS = "HEADER, DELIMITER '\t', DATEFORMAT '%Y%m%d', NULL '\n'"
 
@@ -26,6 +28,7 @@ DEBUG_UI_EXT_LOADED = "UI extension loaded"
 ERROR_IMPORT_FAILURE = "Failed to import '{}': {}"
 ERROR_INVALID_PACKAGE = "Invalid package directory"
 ERROR_SQL_EXEC_FAILED = "SQL execution failed: {}, {}"
+ERROR_UI_PORT_IN_USE = "UI port {} is already in use (is another DuckDB UI instance running?)"
 ERROR_UI_INIT_FAILED = "UI initialization failed: {}"
 ERROR_UI_START_FAILED = "UI start failed: {}"
 ERROR_UNRECOGNISED_FORMAT = "Unrecognised file type: {}"
@@ -185,6 +188,22 @@ def validate_package_path(package_path: str) -> None:
         raise ValueError(ERROR_INVALID_PACKAGE)
 
 
+def is_port_in_use(port: int) -> bool:
+    try:
+        with socket.create_connection(("localhost", port), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
+def ensure_ui_port_available() -> None:
+    # The DuckDB UI keeps its state in a shared database (~/.duckdb/extension_data/ui/ui.db),
+    # so a second UI instance should not be started while another one is running.
+    if is_port_in_use(UI_PORT):
+        logger.error(ERROR_UI_PORT_IN_USE.format(UI_PORT))
+        sys.exit(1)
+
+
 class DuckDBClient:
     def __init__(self, db_path: str = IN_MEMORY_KEYWORD):
         self.conn = duckdb.connect(db_path)  # type: ignore
@@ -212,7 +231,10 @@ class DuckDBClient:
         self.execute_sql_file(SQL_RESOURCES_PATH, ddl_filename)
 
     def start_ui(self):
+        # re-check in case another instance started while files were being imported
+        ensure_ui_port_available()
         try:
+            self.conn.execute(UI_SET_PORT_COMMAND)
             self.conn.execute(UI_START_COMMAND)
         except duckdb.Error as e:
             logger.error(ERROR_UI_START_FAILED.format(e))
@@ -261,6 +283,8 @@ if __name__ == "__main__":
         logger.error(e)
         parser.print_help(sys.stderr)
         sys.exit()
+
+    ensure_ui_port_available()
 
     with tempfile.TemporaryDirectory() as temp_dir:
         if package_location.endswith(".zip"):
