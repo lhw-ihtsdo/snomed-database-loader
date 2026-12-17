@@ -1,13 +1,25 @@
 #!/bin/bash
 set -e;
 
-releasePath=$1
-dbName=$2
-loadType=$3
+#--force-delta may appear anywhere in the arguments
+forceDelta=false
+positionalArgs=()
+for arg in "$@"; do
+	if [ "${arg}" == "--force-delta" ]
+	then
+		forceDelta=true
+	else
+		positionalArgs+=("${arg}")
+	fi
+done
+
+releasePath=${positionalArgs[0]}
+dbName=${positionalArgs[1]}
+loadType=${positionalArgs[2]}
 
 if [ -z ${loadType} ]
 then
-	echo "Usage <release location> <db schema name> <DELTA|SNAP|FULL|ALL>"
+	echo "Usage <release location> <db schema name> <DELTA|SNAP|FULL|ALL> [--force-delta]"
 	exit -1
 fi
 
@@ -50,6 +62,15 @@ then
 	dbUserPassword="-p${newDbPassword}"
 fi
 
+#The server must allow local files to be loaded (OFF by default from MySQL 8.0), so check before doing any work
+localInfile=`mysql -u ${dbUsername} ${dbUserPassword} -N -B -e "SELECT @@GLOBAL.local_infile"`
+if [ "${localInfile}" != "1" ]
+then
+	echo "The MySQL server does not allow local files to be loaded (local_infile is OFF)."
+	echo "As an admin user, run: SET PERSIST local_infile = 1;  (see README.md, Before you start)"
+	exit -1
+fi
+
 includeTransitiveClosure=false
 echo "Calculate and store inferred transitive closure? [Y/N]:"
 read tcResponse
@@ -59,29 +80,53 @@ then
 	includeTransitiveClosure=true
 fi
 
-#Unzip the files here, junking the structure
+#Working files and directory
 localExtract="tmp_extracted"
 generatedLoadScript="tmp_loader.sql"
 generatedEnvScript="tmp_environment-mysql.sql"
 
 #What types of files are we loading - delta, snapshot, full or all?
-case "${loadType}" in 
+case "${loadType}" in
 	'DELTA') fileTypes=(Delta)
-		unzip -j ${releasePath} "*Delta*" -d ${localExtract}
 	;;
 	'SNAP') fileTypes=(Snapshot)
-		unzip -j ${releasePath} "*Snapshot*" -d ${localExtract}
 	;;
 	'FULL') fileTypes=(Full)
-		unzip -j ${releasePath} "*Full*" -d ${localExtract}
 	;;
-	'ALL') fileTypes=(Delta Snapshot Full)	
-		unzip -j ${releasePath} -d ${localExtract}
+	'ALL') fileTypes=(Delta Snapshot Full)
 	;;
 	*) echo "File load type ${loadType} not recognised"
 	exit -1;
 	;;
 esac
+
+#Release packages no longer include Delta files, so only load Delta when there's a Concept Delta,
+#unless forced (eg a translation package has Delta descriptions but no Concept file)
+if [[ " ${fileTypes[*]} " == *" Delta "* && "${forceDelta}" = false ]] && ! unzip -Z1 ${releasePath} | grep -q "sct2_Concept_Delta_"
+then
+	echo -e "\nNo Concept Delta file in the package, so Delta files will not be loaded (use --force-delta to load any that are present)"
+	remainingFileTypes=()
+	for fileType in ${fileTypes[@]}; do
+		if [ "${fileType}" != "Delta" ]
+		then
+			remainingFileTypes+=("${fileType}")
+		fi
+	done
+	fileTypes=(${remainingFileTypes[@]})
+	if [ ${#fileTypes[@]} -eq 0 ]
+	then
+		echo "Nothing left to load"
+		exit -1
+	fi
+fi
+
+#Unzip only the file types being loaded, junking the structure.
+#unzip exits with 11 when a pattern matches nothing, eg forcing Delta on a package without any
+unzipPatterns=()
+for fileType in ${fileTypes[@]}; do
+	unzipPatterns+=("*${fileType}*")
+done
+unzip -j ${releasePath} "${unzipPatterns[@]}" -d ${localExtract} || [ $? -eq 11 ]
 
 	
 #Determine the release date from the filenames
@@ -100,6 +145,7 @@ for fileType in ${fileTypes[@]}; do
 	done
 done
 
+#Parameters: file name pattern, table name, language code, "optional" to skip a missing file silently
 function addLoadScript() {
 	for fileType in ${fileTypes[@]}; do
 		fileName=${1/TYPE/${fileType}}
@@ -119,16 +165,12 @@ function addLoadScript() {
 				tableName=${2} #Files loaded outside of extract directory use own names for table
 				snapshotOnly=true
 				if [ ! -f ${parentPath}${fileName} ]; then
-					echo "Unable to find ${origFilename} or beta version, skipping..."
-					#SI are stopping producing Delta files, so don't worry about those missing
-					if [ "$fileType" == "Delta" ]
-					then 
-						echo "Checking next file type"
-						continue
-					else 
-						echo "Skipping"
-						return
+					#Move on to the next file type, as eg a Full file may exist without its Snapshot
+					if [ "${4}" != "optional" ]
+					then
+						echo "Unable to find ${origFilename} or beta version, skipping..."
 					fi
+					continue
 				fi
 			fi
 		fi
@@ -165,7 +207,8 @@ addLoadScript sct2_sRefset_OWLExpressionTYPE_MOD_DATE.txt owlexpression
 addLoadScript der2_cRefset_AttributeValueTYPE_MOD_DATE.txt attributevaluerefset
 addLoadScript der2_cRefset_AssociationTYPE_MOD_DATE.txt associationrefset
 addLoadScript der2_sRefset_SimpleMapTYPE_MOD_DATE.txt simplemaprefset
-addLoadScript der2_iissscRefset_ComplexMapTYPE_MOD_DATE.txt complexmaprefset
+#ComplexMap is no longer published, but may be present in historical releases
+addLoadScript der2_iissscRefset_ComplexMapTYPE_MOD_DATE.txt complexmaprefset "" optional
 addLoadScript der2_iisssccRefset_ExtendedMapTYPE_MOD_DATE.txt extendedmaprefset
 
 mysql -u ${dbUsername} ${dbUserPassword}  --local-infile << EOF
